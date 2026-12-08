@@ -12,6 +12,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"time"
@@ -30,8 +31,14 @@ func main() {
 		log.Fatal(err)
 	}
 
+	tgClient, err := newTgHttpClient(config.Proxy)
+	if err != nil {
+		log.Fatal(err)
+	}
+
 	opts := []bot.Option{
 		bot.WithDefaultHandler(textCorrectionHandler),
+		bot.WithHTTPClient(time.Minute, tgClient),
 	}
 
 	b, err := bot.New(config.TgBotKey, opts...)
@@ -45,6 +52,29 @@ func main() {
 	case <-ctx.Done():
 		return
 	}
+}
+
+// newTgHttpClient returns the client for Telegram API, going through SOCKS5 proxy if it is enabled.
+func newTgHttpClient(cfg Proxy) (*http.Client, error) {
+	client := &http.Client{Timeout: time.Minute}
+	if !cfg.Enabled {
+		return client, nil
+	}
+	if cfg.Addr == "" {
+		return nil, fmt.Errorf("proxy is enabled, but address is empty")
+	}
+
+	proxyURL := &url.URL{Scheme: "socks5", Host: cfg.Addr}
+	if cfg.User != "" && cfg.Pass != "" {
+		proxyURL.User = url.UserPassword(cfg.User, cfg.Pass)
+	}
+
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = http.ProxyURL(proxyURL)
+	client.Transport = transport
+
+	log.Printf("Proxy %s enabled", cfg.Addr)
+	return client, nil
 }
 
 func textCorrectionHandler(ctx context.Context, b *bot.Bot, update *models.Update) {
@@ -142,10 +172,10 @@ func completion(txt string) string {
 	httpReq, _ := http.NewRequest("POST", config.CompletionEndpoint, body)
 	httpReq.Header.Set("Authorization", fmt.Sprintf("Api-Key %s", config.YandexKey))
 	resp, err := httpClient.Do(httpReq)
-	defer resp.Body.Close()
 	if err != nil {
 		return err.Error()
 	}
+	defer resp.Body.Close()
 	bodyBytes, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return err.Error()
@@ -154,6 +184,9 @@ func completion(txt string) string {
 	err = json.Unmarshal(bodyBytes, &s)
 	if err != nil {
 		return err.Error()
+	}
+	if len(s.Result.Alternatives) == 0 {
+		return fmt.Sprintf("пустой ответ YandexGPT: %s %s", resp.Status, bodyBytes)
 	}
 
 	return s.Result.Alternatives[0].Message.Text

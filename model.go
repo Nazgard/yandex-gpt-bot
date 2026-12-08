@@ -6,6 +6,14 @@ type Config struct {
 	YandexFolder       string `long:"YandexFolder" env:"YANDEX_FOLDER" description:"yandex cloud folder"`
 	YandexKey          string `long:"YandexKey" env:"YANDEX_KEY" description:"yandex cloud api key"`
 	MessageMaxSize     int    `long:"MessageMaxSize" env:"MESSAGE_MAX_SIZE" default:"4096" description:"telegram message max size"`
+	Proxy              Proxy
+}
+
+type Proxy struct {
+	Enabled bool   `long:"ProxyEnable" env:"ENABLED" description:"Proxy is enabled"`
+	Addr    string `long:"ProxyAdd" env:"ADDR" description:"Proxy addr"`
+	User    string `long:"ProxyUser" env:"USER" description:"Proxy user"`
+	Pass    string `long:"ProxyPass" env:"PASS" description:"Proxy pass"`
 }
 
 type gptReq struct {
