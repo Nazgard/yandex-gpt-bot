@@ -1,2 +1,4 @@
 local.env
-.idea
+*.env
+.idea/
+*.exe
