@@ -1,5 +1,5 @@
 build:
-	docker build -t cr.yandex/crpbjrij9hsbb1q5fj6s/bot-yandex-gpt .
+	docker build --provenance=false -tcr.yandex/crpbjrij9hsbb1q5fj6s/bot-yandex-gpt .
 
 push:
 	docker push cr.yandex/crpbjrij9hsbb1q5fj6s/bot-yandex-gpt
