@@ -19,8 +19,12 @@ const (
 		"Букву \"ё\" не менять на \"е\". " +
 		"Не фантазируй."
 
-	maxTokens       = "2000"
-	maxResponseSize = 1 << 20
+	maxTokens = "2000"
+	// Every streamed chunk repeats the whole text, so the limit is generous.
+	maxResponseSize = 32 << 20
+	maxErrorSize    = 4 << 10
+
+	statusPartial = "ALTERNATIVE_STATUS_PARTIAL"
 
 	statusTruncated = "ALTERNATIVE_STATUS_TRUNCATED_FINAL"
 	statusFiltered  = "ALTERNATIVE_STATUS_CONTENT_FILTER"
@@ -78,10 +82,12 @@ type response struct {
 }
 
 // Correct returns text with grammar, spelling and punctuation mistakes fixed.
-func (c *Client) Correct(ctx context.Context, text string) (string, error) {
+// If onText is not nil, the answer is streamed and onText receives everything
+// generated so far.
+func (c *Client) Correct(ctx context.Context, text string, onText func(string)) (string, error) {
 	payload, err := json.Marshal(request{
 		ModelURI: c.modelURI,
-		Options:  options{Temperature: "0", MaxTokens: maxTokens},
+		Options:  options{Stream: onText != nil, Temperature: "0", MaxTokens: maxTokens},
 		Messages: []message{
 			{Role: "system", Text: systemPrompt},
 			{Role: "user", Text: text},
@@ -104,31 +110,47 @@ func (c *Client) Correct(ctx context.Context, text string) (string, error) {
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize))
-	if err != nil {
-		return "", fmt.Errorf("yandexgpt: read response: %w", err)
-	}
 	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorSize))
 		return "", fmt.Errorf("yandexgpt: unexpected status %s: %s", resp.Status, body)
 	}
+	return readAnswer(io.LimitReader(resp.Body, maxResponseSize), onText)
+}
 
-	var res response
-	if err := json.Unmarshal(body, &res); err != nil {
-		return "", fmt.Errorf("yandexgpt: decode response: %w", err)
-	}
-	if len(res.Result.Alternatives) == 0 {
-		return "", errors.New("yandexgpt: no alternatives in response")
+// readAnswer reads a sequence of JSON responses: a single one, or one per
+// streamed chunk. Each carries the whole text generated so far.
+func readAnswer(r io.Reader, onText func(string)) (string, error) {
+	decoder := json.NewDecoder(r)
+	var text, status string
+	for {
+		var res response
+		err := decoder.Decode(&res)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return "", fmt.Errorf("yandexgpt: decode response: %w", err)
+		}
+		if len(res.Result.Alternatives) == 0 {
+			return "", errors.New("yandexgpt: no alternatives in response")
+		}
+
+		alt := res.Result.Alternatives[0]
+		text, status = alt.Message.Text, alt.Status
+		if onText != nil && status == statusPartial && text != "" {
+			onText(text)
+		}
 	}
 
-	alt := res.Result.Alternatives[0]
-	switch alt.Status {
-	case statusTruncated:
+	switch {
+	case status == statusTruncated:
 		return "", ErrTruncated
-	case statusFiltered:
+	case status == statusFiltered:
 		return "", ErrFiltered
-	}
-	if alt.Message.Text == "" {
+	case status == statusPartial:
+		return "", fmt.Errorf("yandexgpt: stream interrupted: %w", io.ErrUnexpectedEOF)
+	case text == "":
 		return "", errors.New("yandexgpt: empty answer")
 	}
-	return alt.Message.Text, nil
+	return text, nil
 }

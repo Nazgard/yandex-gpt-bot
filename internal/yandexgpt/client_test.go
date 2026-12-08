@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 )
 
@@ -48,7 +49,7 @@ func TestCorrect(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			got, err := New(srv.URL, "folder", "key", srv.Client()).Correct(t.Context(), "превет")
+			got, err := New(srv.URL, "folder", "key", srv.Client()).Correct(t.Context(), "превет", nil)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("error = %v, wantErr %v", err, tt.wantErr)
 			}
@@ -59,5 +60,37 @@ func TestCorrect(t *testing.T) {
 				t.Errorf("got %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestCorrectStream(t *testing.T) {
+	chunk := func(text, status string) string {
+		return `{"result":{"alternatives":[{"message":{"role":"assistant","text":"` + text + `"},"status":"` + status + `"}]}}` + "\n"
+	}
+	serve := func(body string) *Client {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req request
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || !req.Options.Stream {
+				t.Errorf("stream is not requested: %+v, %v", req.Options, err)
+			}
+			_, _ = io.WriteString(w, body)
+		}))
+		t.Cleanup(srv.Close)
+		return New(srv.URL, "folder", "key", srv.Client())
+	}
+
+	var seen []string
+	client := serve(chunk("При", statusPartial) + chunk("Привет", statusPartial) + chunk("Привет!", "ALTERNATIVE_STATUS_FINAL"))
+	got, err := client.Correct(t.Context(), "превет", func(text string) { seen = append(seen, text) })
+	if err != nil || got != "Привет!" {
+		t.Fatalf("Correct() = %q, %v", got, err)
+	}
+	if want := []string{"При", "Привет"}; !slices.Equal(seen, want) {
+		t.Errorf("progress = %q, want %q", seen, want)
+	}
+
+	_, err = serve(chunk("При", statusPartial)).Correct(t.Context(), "превет", func(string) {})
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("interrupted stream: error = %v", err)
 	}
 }

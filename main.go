@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/go-telegram/bot"
+	"github.com/go-telegram/bot/models"
 	"github.com/umputun/go-flags"
 
 	"bot-yandex-gpt/internal/corrector"
@@ -59,6 +60,10 @@ func run(ctx context.Context, args []string) error {
 	b, err := bot.New(cfg.TgBotKey,
 		bot.WithDefaultHandler(handler.Handle),
 		bot.WithHTTPClient(pollTimeout, newTelegramClient(cfg.Proxy)),
+		bot.WithAllowedUpdates(bot.AllowedUpdates{
+			models.AllowedUpdateMessage,
+			models.AllowedUpdateStoppedMessageGeneration,
+		}),
 		bot.WithErrorsHandler(func(err error) { log.Error("telegram", "error", err) }),
 	)
 	if err != nil {
