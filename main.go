@@ -1,67 +1,83 @@
+// Command bot-yandex-gpt is a Telegram bot that fixes mistakes in texts with YandexGPT.
 package main
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
-	"github.com/go-telegram/bot"
-	"github.com/go-telegram/bot/models"
-	"github.com/sergi/go-diff/diffmatchpatch"
-	"github.com/umputun/go-flags"
-	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
+	"strings"
+	"syscall"
 	"time"
+
+	"github.com/go-telegram/bot"
+	"github.com/umputun/go-flags"
+
+	"bot-yandex-gpt/internal/corrector"
+	"bot-yandex-gpt/internal/yandexgpt"
 )
 
-var dmp = diffmatchpatch.New()
-var httpClient = http.Client{Timeout: 1 * time.Minute}
-var config = &Config{}
-var allowedUserIds = map[int64]any{2170045: nil, 980797409: nil}
+const (
+	completionTimeout = time.Minute
+	pollTimeout       = time.Minute
+	// telegramTimeout must exceed pollTimeout, or long polling gets cut off.
+	telegramTimeout = pollTimeout + 30*time.Second
+)
 
 func main() {
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer cancel()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
-	if _, err := flags.Parse(config); err != nil {
-		log.Fatal(err)
-	}
-
-	tgClient, err := newTgHttpClient(config.Proxy)
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	opts := []bot.Option{
-		bot.WithDefaultHandler(textCorrectionHandler),
-		bot.WithHTTPClient(time.Minute, tgClient),
-	}
-
-	b, err := bot.New(config.TgBotKey, opts...)
-	if err != nil {
-		panic(err.Error())
-	}
-
-	b.Start(ctx)
-
-	select {
-	case <-ctx.Done():
-		return
+	if err := run(ctx, os.Args[1:]); err != nil {
+		var flagsErr *flags.Error
+		if errors.As(err, &flagsErr) && flagsErr.Type == flags.ErrHelp {
+			fmt.Println(flagsErr.Message)
+			return
+		}
+		// Transport errors quote the request URL, which contains the bot token.
+		fmt.Fprintln(os.Stderr, "error:", redact(err.Error(), os.Getenv("TG_BOT_KEY")))
+		stop()
+		os.Exit(1)
 	}
 }
 
-// newTgHttpClient returns the client for Telegram API, going through SOCKS5 proxy if it is enabled.
-func newTgHttpClient(cfg Proxy) (*http.Client, error) {
-	client := &http.Client{Timeout: time.Minute}
-	if !cfg.Enabled {
-		return client, nil
+func run(ctx context.Context, args []string) error {
+	cfg, err := parseConfig(args)
+	if err != nil {
+		return fmt.Errorf("config: %w", err)
 	}
-	if cfg.Addr == "" {
-		return nil, fmt.Errorf("proxy is enabled, but address is empty")
+	log := newLogger(cfg.TgBotKey)
+
+	gpt := yandexgpt.New(cfg.CompletionEndpoint, cfg.YandexFolder, cfg.YandexKey,
+		&http.Client{Timeout: completionTimeout})
+	handler := corrector.New(gpt, cfg.AllowedUserIDs, cfg.MessageMaxSize, log)
+
+	b, err := bot.New(cfg.TgBotKey,
+		bot.WithDefaultHandler(handler.Handle),
+		bot.WithHTTPClient(pollTimeout, newTelegramClient(cfg.Proxy)),
+		bot.WithErrorsHandler(func(err error) { log.Error("telegram", "error", err) }),
+	)
+	if err != nil {
+		// %s rather than %w: the cause must not escape redaction.
+		return fmt.Errorf("create bot: %s", redact(err.Error(), cfg.TgBotKey))
+	}
+
+	log.Info("bot started", "proxy", cfg.Proxy.Enabled)
+	b.Start(ctx) // blocks until ctx is done and all handlers have returned
+	log.Info("bot stopped")
+	return nil
+}
+
+// newTelegramClient returns the client for the Telegram API,
+// going through the SOCKS5 proxy if it is enabled.
+func newTelegramClient(cfg proxyConfig) *http.Client {
+	client := &http.Client{Timeout: telegramTimeout}
+	if !cfg.Enabled {
+		return client
 	}
 
 	proxyURL := &url.URL{Scheme: "socks5", Host: cfg.Addr}
@@ -72,122 +88,24 @@ func newTgHttpClient(cfg Proxy) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = http.ProxyURL(proxyURL)
 	client.Transport = transport
-
-	log.Printf("Proxy %s enabled", cfg.Addr)
-	return client, nil
+	return client
 }
 
-func textCorrectionHandler(ctx context.Context, b *bot.Bot, update *models.Update) {
-	_, e := allowedUserIds[update.Message.From.ID]
-	if !e {
-		messageParams := bot.SendMessageParams{
-			ChatID: update.Message.From.ID,
-			Text:   "Тебе не доступен бот",
-		}
-		_, err := b.SendMessage(ctx, &messageParams)
-		if err != nil {
-			log.Println(err.Error())
-		}
-		return
-	}
-	sourceText := update.Message.Text
-	sourceTextRunes := []rune(sourceText)
-	if len(sourceTextRunes) > config.MessageMaxSize {
-		messageParams := bot.SendMessageParams{
-			ChatID: update.Message.Chat.ID,
-			Text:   fmt.Sprintf("Размер сообщения %d превышает допустимый %d", len(sourceTextRunes), config.MessageMaxSize),
-		}
-		_, err := b.SendMessage(ctx, &messageParams)
-		if err != nil {
-			log.Println(err.Error())
-		}
-		return
-	}
-
-	awaitMessage, err := b.SendMessage(ctx, &bot.SendMessageParams{
-		ChatID:          update.Message.Chat.ID,
-		MessageThreadID: update.Message.MessageThreadID,
-		Text:            "Запрос принял. Обрабатываю...",
-	})
-	if err != nil {
-		log.Println(err.Error())
-	}
-
-	patchedText := completion(sourceText)
-
-	editMessageParams := bot.EditMessageTextParams{
-		ChatID:    update.Message.Chat.ID,
-		MessageID: awaitMessage.ID,
-		Text:      patchedText,
-	}
-	msg, err := b.EditMessageText(ctx, &editMessageParams)
-	if err != nil {
-		log.Println(err.Error())
-	}
-
-	diffs := dmp.DiffMain(sourceText, patchedText, false)
-	html := fmt.Sprintf("<html lang=\"ru\"> <head> <meta charset=\"utf-8\"> </head> <body>%s</body> </html>", dmp.DiffPrettyHtml(diffs))
-
-	docParams := bot.SendDocumentParams{
-		ChatID:          update.Message.Chat.ID,
-		Caption:         "Исправления",
-		MessageThreadID: msg.MessageThreadID,
-		Document: &models.InputFileUpload{
-			Filename: "Исправления.html",
-			Data:     bytes.NewReader([]byte(html)),
+// newLogger returns a logger that never writes the secret.
+func newLogger(secret string) *slog.Logger {
+	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
+		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+			if err, ok := a.Value.Any().(error); ok {
+				return slog.String(a.Key, redact(err.Error(), secret))
+			}
+			return a
 		},
-	}
-	_, err = b.SendDocument(ctx, &docParams)
-	if err != nil {
-		log.Println(err.Error())
-	}
+	}))
 }
 
-func completion(txt string) string {
-	req := gptReq{
-		ModelUri: fmt.Sprintf("gpt://%s/yandexgpt", config.YandexFolder),
-		CompletionOptions: CompletionOptions{
-			Stream:      false,
-			Temperature: "0",
-			MaxTokens:   "2000",
-		},
-		Messages: []Message{
-			{
-				Role: "system",
-				Text: "Исправь грамматические, орфографические и пунктуационные ошибки в тексте. " +
-					"Сохраняй исходный порядок слов. " +
-					"Даты и факты не изменять. " +
-					"Звёздочками не обрамлять. " +
-					"Букву \"ё\" не менять на \"е\". " +
-					"Не фантазируй.",
-			},
-			{
-				Role: "user",
-				Text: txt,
-			},
-		},
+func redact(s, secret string) string {
+	if secret == "" {
+		return s
 	}
-	marshal, _ := json.Marshal(req)
-	body := bytes.NewReader(marshal)
-	httpReq, _ := http.NewRequest("POST", config.CompletionEndpoint, body)
-	httpReq.Header.Set("Authorization", fmt.Sprintf("Api-Key %s", config.YandexKey))
-	resp, err := httpClient.Do(httpReq)
-	if err != nil {
-		return err.Error()
-	}
-	defer resp.Body.Close()
-	bodyBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return err.Error()
-	}
-	var s gptRes
-	err = json.Unmarshal(bodyBytes, &s)
-	if err != nil {
-		return err.Error()
-	}
-	if len(s.Result.Alternatives) == 0 {
-		return fmt.Sprintf("пустой ответ YandexGPT: %s %s", resp.Status, bodyBytes)
-	}
-
-	return s.Result.Alternatives[0].Message.Text
+	return strings.ReplaceAll(s, secret, "***")
 }

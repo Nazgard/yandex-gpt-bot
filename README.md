@@ -8,7 +8,7 @@ Telegram-бот, который исправляет грамматически�
 2. Бот отвечает исправленным вариантом.
 3. Следом приходит файл `Исправления.html` с подсветкой изменений.
 
-Доступ ограничен списком Telegram ID: он задаётся в переменной `allowedUserIds` в [main.go](main.go).
+Доступ ограничен списком Telegram ID: он задаётся переменной `ALLOWED_USER_IDS`.
 
 ## Настройка
 
@@ -23,6 +23,7 @@ Telegram-бот, который исправляет грамматически�
 | `YANDEX_KEY` | `--YandexKey` | API-ключ Yandex Cloud | |
 | `COMPLETION_ENDPOINT` | `--CompletionEndpoint` | URL API генерации | `https://llm.api.cloud.yandex.net/foundationModels/v1/completion` |
 | `MESSAGE_MAX_SIZE` | `--MessageMaxSize` | максимальная длина сообщения в символах | `4096` |
+| `ALLOWED_USER_IDS` | `--AllowedUserID` (можно повторять) | Telegram ID с доступом к боту, через запятую | `2170045,980797409` |
 | `ENABLED` | `--ProxyEnable` | ходить в Telegram через SOCKS5-прокси | `false` |
 | `ADDR` | `--ProxyAdd` | адрес прокси, `host:port` | |
 | `USER` | `--ProxyUser` | пользователь прокси | |
